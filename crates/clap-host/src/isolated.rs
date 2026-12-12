@@ -145,10 +145,10 @@ fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
     }
 }
 
-/// In the helper: if `args` (the app's arguments after the program name) ask for a CLAP scan, load
+/// In the helper: if `args` (the app's arguments after the program name, as `args_os` gives them) ask for a CLAP scan, load
 /// that one file, print the result line and return the exit code; otherwise `None`. Call before
 /// anything else in `main` (in particular before the logger opens the user's log file).
-pub fn worker_main(args: &[String]) -> Option<i32> {
+pub fn worker_main(args: &[std::ffi::OsString]) -> Option<i32> {
     let (Some(flag), Some(format), Some(path)) = (args.first(), args.get(1), args.get(2)) else { return None };
     if flag != WORKER_ARG || format != FORMAT {
         return None;
