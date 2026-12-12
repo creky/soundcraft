@@ -25,7 +25,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
@@ -39,10 +39,17 @@ const RESULT_PREFIX: &str = "SOUNDCRAFT-PLUGIN-SCAN ";
 /// A helper still running after this is killed and its file skipped. Generous on purpose: some
 /// plugins show a licence or activation dialog while they load and wait for it to be answered.
 const TIMEOUT: Duration = Duration::from_secs(120);
+/// After a helper has answered, how long it may take to exit before it is stopped. A plugin can hang
+/// in its own module exit; its answer is already in.
+const EXIT_GRACE: Duration = Duration::from_secs(10);
+/// How long to wait for an answer still on its way through the pipe after the helper has gone.
+const READ_GRACE: Duration = Duration::from_secs(5);
 /// Most helpers at once (each one is a whole process with a plugin loaded in it).
 const MAX_WORKERS: usize = 8;
 /// The most output read from one helper (a plugin printing without end can't fill memory).
 const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
+/// The longest line of output kept: the answer for a shell plugin with many classes is the largest.
+const MAX_LINE: usize = 16 * 1024 * 1024;
 /// Bumped when the cache's shape or meaning changes; an older file is ignored.
 const CACHE_VERSION: u32 = 1;
 
@@ -195,10 +202,91 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
+/// Reads a helper's output and sends its marked result line as soon as that line is complete: not
+/// at end of file, because a process the plugin started (a licence agent) can inherit the pipe and
+/// keep it open after the helper has answered and gone. Other lines are dropped as they are read
+/// and a line is never kept longer than [`MAX_LINE`], so a plugin printing without end can't fill
+/// memory; reading stops for good after [`MAX_OUTPUT`] bytes.
+fn read_result(mut out: impl Read, tx: &mpsc::Sender<String>) {
+    let mut line: Vec<u8> = Vec::new();
+    // The line being read is not a result line (it started with something else, or is too long).
+    let mut ignore = false;
+    let mut total: u64 = 0;
+    let mut chunk = [0u8; 8192];
+    let prefix = RESULT_PREFIX.as_bytes();
+    let send = |line: &[u8]| -> bool {
+        match line.strip_prefix(prefix) {
+            Some(rest) => {
+                // A closed channel means the scan no longer wants the answer; stop reading either way.
+                let _ = tx.send(String::from_utf8_lossy(rest).trim_end().to_string());
+                true
+            }
+            None => false,
+        }
+    };
+    while total < MAX_OUTPUT {
+        let n = match out.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        total = total.saturating_add(n as u64);
+        for &b in chunk.get(..n).unwrap_or_default() {
+            if b == b'\n' {
+                if !ignore && send(&line) {
+                    return;
+                }
+                line.clear();
+                ignore = false;
+            } else if !ignore {
+                line.push(b);
+                let started_wrong = line.len() <= prefix.len() && !prefix.starts_with(&line);
+                if started_wrong || line.len() > MAX_LINE {
+                    ignore = true;
+                    line.clear();
+                }
+            }
+        }
+    }
+    // A last line without its newline.
+    if !ignore {
+        send(&line);
+    }
+}
+
+/// Stops a helper and gives it a moment to be gone. Not waited for without end: a plugin stuck in
+/// the system's loader can outlive a kill, and the scan must go on without it.
+fn stop(child: &mut Child) {
+    let _ = child.kill();
+    let until = Instant::now() + Duration::from_secs(2);
+    while Instant::now() < until {
+        if !matches!(child.try_wait(), Ok(None)) {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+/// What the helper's marked line says.
+fn decode(answer: &str, status: Option<ExitStatus>) -> Outcome {
+    match serde_json::from_str::<Outcome>(answer) {
+        Ok(o) => o,
+        Err(e) => Outcome::Crashed(format!("unreadable answer ({e}){}", status.map_or(String::new(), |s| format!(", {}", describe(s))))),
+    }
+}
+
 /// Runs one helper on `bundle`.
 fn scan_in_helper(exe: &Path, bundle: &Path) -> Outcome {
     let mut cmd = Command::new(exe);
-    cmd.arg(WORKER_ARG).arg(FORMAT).arg(bundle).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    cmd.arg(WORKER_ARG).arg(FORMAT).arg(bundle);
+    run_helper(cmd, bundle)
+}
+
+/// Starts `cmd` (a helper for `bundle`) and waits for its answer. The answer counts as soon as
+/// the helper has printed it, however the helper ends: a plugin that hangs or crashes in its own
+/// module exit, after the scan is done, still costs nothing (that is logged, not hidden). With no
+/// answer, a helper that exits is a crash and one that outlives [`TIMEOUT`] is killed.
+fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
@@ -209,38 +297,65 @@ fn scan_in_helper(exe: &Path, bundle: &Path) -> Outcome {
         Ok(c) => c,
         Err(e) => return Outcome::Failed(format!("cannot start the plugin scanner: {e}")),
     };
-    // Read on another thread: a large shell plugin's answer can outgrow the pipe, and the helper
-    // would block writing it. A channel rather than a join, because a process the plugin started
-    // (a licence agent) can inherit the pipe and keep it open after the helper is gone.
-    let (tx, rx) = mpsc::channel();
-    if let Some(out) = child.stdout.take() {
-        let _ = std::thread::Builder::new().name("plugin-scan-read".into()).spawn(move || {
-            let mut bytes = Vec::new();
-            let _ = out.take(MAX_OUTPUT).read_to_end(&mut bytes);
-            let _ = tx.send(bytes);
-        });
+    // Read on another thread, so a large shell plugin's answer can't fill the pipe and block the
+    // helper. Never joined: it ends at end of file, at the answer or at the output limit.
+    let (tx, rx) = mpsc::channel::<String>();
+    let reader = child.stdout.take().map(|out| std::thread::Builder::new().name("plugin-scan-read".into()).spawn(move || read_result(out, &tx)));
+    if !matches!(reader, Some(Ok(_))) {
+        stop(&mut child);
+        return Outcome::Failed("cannot start the plugin scanner: no output reader".to_string());
     }
     let started = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(s)) => break Some(s),
-            Ok(None) if started.elapsed() >= TIMEOUT => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(20)),
-            Err(e) => return Outcome::Crashed(format!("lost the plugin scanner: {e}")),
+    let mut answer: Option<(String, Instant)> = None;
+    let mut exited: Option<ExitStatus> = None;
+    loop {
+        if answer.is_none()
+            && let Ok(a) = rx.try_recv()
+        {
+            answer = Some((a, Instant::now()));
         }
-    };
-    let Some(status) = status else { return Outcome::TimedOut };
-    let bytes = rx.recv_timeout(Duration::from_secs(5)).unwrap_or_default();
-    let text = String::from_utf8_lossy(&bytes);
-    let answer = text.lines().find_map(|l| l.strip_prefix(RESULT_PREFIX));
-    match answer.map(serde_json::from_str::<Outcome>) {
-        Some(Ok(o)) => o,
-        Some(Err(e)) => Outcome::Crashed(format!("unreadable answer ({e}), {}", describe(status))),
-        None => Outcome::Crashed(describe(status)),
+        if exited.is_none() {
+            match child.try_wait() {
+                Ok(s) => exited = s,
+                Err(e) => {
+                    stop(&mut child);
+                    return Outcome::Crashed(format!("lost the plugin scanner: {e}"));
+                }
+            }
+        }
+        match (&answer, exited) {
+            (Some((a, _)), Some(status)) => {
+                if !status.success() {
+                    log::warn!(
+                        "VST3 plugin {} answered the scan, then ended abnormally ({}); its answer is used",
+                        bundle.display(),
+                        describe(status)
+                    );
+                }
+                return decode(a, Some(status));
+            }
+            (Some((a, at)), None) if at.elapsed() >= EXIT_GRACE => {
+                log::warn!(
+                    "VST3 plugin {} answered the scan but did not exit within {} s; stopped, its answer is used",
+                    bundle.display(),
+                    EXIT_GRACE.as_secs()
+                );
+                stop(&mut child);
+                return decode(a, None);
+            }
+            (None, Some(status)) => {
+                // The helper is gone; its answer may still be on its way through the reader.
+                return match rx.recv_timeout(READ_GRACE) {
+                    Ok(a) => decode(&a, Some(status)),
+                    Err(_) => Outcome::Crashed(describe(status)),
+                };
+            }
+            (None, None) if started.elapsed() >= TIMEOUT => {
+                stop(&mut child);
+                return Outcome::TimedOut;
+            }
+            _ => std::thread::sleep(Duration::from_millis(20)),
+        }
     }
 }
 
@@ -389,5 +504,43 @@ mod tests {
             return;
         }
         assert!(matches!(scan_in_helper(&exe, Path::new("x.vst3")), Outcome::Crashed(_)));
+    }
+
+    /// A `sh` helper that runs `script`, for the helper-process tests.
+    #[cfg(unix)]
+    fn sh(script: &str) -> Outcome {
+        let mut cmd = Command::new("/bin/sh");
+        cmd.arg("-c").arg(script);
+        run_helper(cmd, Path::new("x.vst3"))
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_is_used_while_another_process_still_holds_the_pipe_open() {
+        // The helper answers and exits; a process it started (a licence agent) keeps its output open.
+        let outcome = sh(r#"sleep 8 & echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'"#);
+        assert!(matches!(outcome, Outcome::Found(ref d) if d.is_empty()), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_after_other_output_is_found() {
+        let outcome = sh(r#"echo noise; printf 'partial'; echo; echo 'SOUNDCRAFT-PLUGIN-SCAN {"failed":"nope"}'; echo after"#);
+        assert!(matches!(outcome, Outcome::Failed(ref why) if why == "nope"), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn output_without_end_or_answer_is_cut_off_and_reported_as_crashed() {
+        // Endless output with no newline: read up to the limit, never kept, and no answer.
+        let outcome = sh("yes | tr -d '\\n'");
+        assert!(matches!(outcome, Outcome::Crashed(_)), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_counts_even_when_the_helper_then_fails() {
+        let outcome = sh(r#"echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'; exit 3"#);
+        assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
     }
 }
