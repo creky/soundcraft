@@ -125,7 +125,7 @@ mod api {
 
 #[cfg(target_arch = "wasm32")]
 mod api {
-    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo};
+    use super::{ClapDescriptor, ClapError, Path, PathBuf, Plugin, PluginInfo, ScanState};
 
     pub fn cached() -> Option<Vec<ClapDescriptor>> {
         Some(Vec::new())
