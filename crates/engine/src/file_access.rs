@@ -72,6 +72,26 @@ fn kind(access: &Access) -> &'static str {
     }
 }
 
+/// What to do with the app's settings folder once it has been resolved against the write roots.
+#[derive(Debug, PartialEq)]
+enum SettingsExclusion {
+    /// Nothing may be written inside this folder.
+    Folder(PathBuf),
+    /// The folder is on a network share, device or verbatim prefix that no write root stands on, so
+    /// no write can reach it: nothing to exclude.
+    Unreachable,
+    /// The folder can't be resolved for any other reason; a write might still overlap it.
+    Unresolvable,
+}
+
+fn settings_exclusion(resolved: Result<PathBuf, String>) -> SettingsExclusion {
+    match resolved {
+        Ok(folder) => SettingsExclusion::Folder(folder),
+        Err(e) if is_off_disk_refusal(&e) => SettingsExclusion::Unreachable,
+        Err(_) => SettingsExclusion::Unresolvable,
+    }
+}
+
 impl Root {
     /// The folder at `path`, which must exist.
     fn open(path: &Path, access: Access) -> Result<Self, RootError> {
@@ -117,11 +137,14 @@ impl AutomationRoots {
         // the write roots, as a write is in `check`: a folder on a share no write root is on is
         // never reached by a write anyway.
         let folders: Vec<&Path> = next.write.iter().map(|r| r.resolved.as_path()).collect();
-        match resolve(dir, &folders) {
-            Ok(denied) => next.no_write.push(denied),
-            // The settings folder can't be resolved, so no exclusion could be compared with a
+        match settings_exclusion(resolve(dir, &folders)) {
+            SettingsExclusion::Folder(denied) => next.no_write.push(denied),
+            // Off this computer's disks and on no write root's share: a write there is refused by
+            // `check` for the same reason, so there is nothing to exclude and the roots stay.
+            SettingsExclusion::Unreachable => {}
+            // Can't be resolved for another reason, so no exclusion could be compared with a
             // write: fail closed and grant no writes at all, rather than store it unresolved.
-            Err(_) => next.write.clear(),
+            SettingsExclusion::Unresolvable => next.write.clear(),
         }
         Arc::new(next)
     }
@@ -350,6 +373,18 @@ fn is_device_name(component: &str) -> bool {
     matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL" | "CLOCK$" | "CONIN$" | "CONOUT$") || numbered("COM") || numbered("LPT")
 }
 
+/// The refusals for a path on a network share, a device or a non-disk verbatim prefix.
+const REFUSED_UNC: &str = "UNC paths are refused unless a root is on the same server and share";
+const REFUSED_DEVICE: &str = "device paths are refused";
+const REFUSED_VERBATIM: &str = "verbatim paths are refused unless a root uses the same prefix";
+
+/// Whether the error of [`resolve`] is one of those refusals: the path (or a link on the way to it)
+/// leads off this computer's disks to somewhere no root stands on. The refusal comes first in the
+/// message, so a path that merely contains this text doesn't count.
+fn is_off_disk_refusal(error: &str) -> bool {
+    [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM].iter().any(|why| error.starts_with(&format!("automation path rejected: {why}: ")))
+}
+
 /// A Windows path prefix that isn't a local disk: opening or even resolving a path that starts
 /// with one can reach another computer.
 #[derive(Debug)]
@@ -398,9 +433,9 @@ impl OffDisk {
     /// The refusal for a path with this prefix, which names the prefix.
     fn refusal(&self) -> &'static str {
         match self {
-            Self::Unc(..) => "UNC paths are refused unless a root is on the same server and share",
-            Self::Device => "device paths are refused",
-            Self::Verbatim(_) => "verbatim paths are refused unless a root uses the same prefix",
+            Self::Unc(..) => REFUSED_UNC,
+            Self::Device => REFUSED_DEVICE,
+            Self::Verbatim(_) => REFUSED_VERBATIM,
         }
     }
 
@@ -595,6 +630,38 @@ mod tests {
         let guarded = AutomationRoots::denying_writes_in(&roots, &settings);
         assert_eq!(guarded.check(s(base.join("out/new.scraft")), Access::Write), Ok(()));
         assert!(guarded.check(s(settings.join("agents.json")), Access::Write).is_err());
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    /// A settings folder that is off this computer's disks and on no write root's share leaves the write roots as
+    /// they are (a write there is refused anyway); one that can't be resolved for another reason grants no writes.
+    #[test]
+    fn the_settings_exclusion_follows_why_the_folder_did_not_resolve() {
+        let folder = PathBuf::from("/work/settings");
+        assert_eq!(settings_exclusion(Ok(folder.clone())), SettingsExclusion::Folder(folder));
+        for why in [REFUSED_UNC, REFUSED_DEVICE, REFUSED_VERBATIM] {
+            let e = format!(r"automation path rejected: {why}: \\server\share\settings");
+            assert_eq!(settings_exclusion(Err(e)), SettingsExclusion::Unreachable, "{why}");
+        }
+        for e in [
+            "automation path rejected: path is empty",
+            r"automation path rejected: a name Windows trims: C:\work\settings.",
+            r"automation path rejected: too many links: C:\work\settings",
+            r"automation path rejected: cannot resolve C:\work\settings: permission denied",
+            // The refusal's wording inside a path doesn't make an ambiguous failure harmless.
+            r"automation path rejected: a name Windows trims: C:\work\device paths are refused: x.",
+        ] {
+            assert_eq!(settings_exclusion(Err(e.into())), SettingsExclusion::Unresolvable, "{e}");
+        }
+    }
+
+    /// On Windows, a settings folder on a share no write root is on keeps the write roots.
+    #[cfg(windows)]
+    #[test]
+    fn a_settings_folder_on_another_share_leaves_the_write_roots() {
+        let (base, roots) = folders("settings-share");
+        let guarded = AutomationRoots::denying_writes_in(&roots, Path::new(r"\\203.0.113.5\s\settings"));
+        assert_eq!(guarded.check(s(base.join("out/new.scraft")), Access::Write), Ok(()));
         let _ = std::fs::remove_dir_all(base);
     }
 
