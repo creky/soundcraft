@@ -67,14 +67,13 @@ pub fn load_bundle(path: &Path) -> Result<Vec<Vst3Descriptor>, Vst3Error> {
 /// Scans `dirs` (uncached). Unloadable files are logged and skipped; the first plugin with a
 /// given id wins.
 pub fn scan_paths(dirs: &[PathBuf]) -> Vec<Vst3Descriptor> {
-    scan_dirs(dirs, false)
+    scan_dirs(dirs, crate::isolated::CacheUse::None)
 }
 
-/// [`scan_paths`], in helper processes when the app enabled them ([`crate::isolated`]); `force`
-/// ignores their cache.
-fn scan_dirs(dirs: &[PathBuf], force: bool) -> Vec<Vst3Descriptor> {
+/// [`scan_paths`], in helper processes when the app enabled them ([`crate::isolated`]).
+fn scan_dirs(dirs: &[PathBuf], cache_use: crate::isolated::CacheUse) -> Vec<Vst3Descriptor> {
     let bundles = paths::find_bundles(dirs);
-    let found = if crate::isolated::enabled() { crate::isolated::scan(&bundles, force) } else { scan_in_process(&bundles) };
+    let found = if crate::isolated::enabled() { crate::isolated::scan(&bundles, cache_use) } else { scan_in_process(&bundles) };
     let mut out: Vec<Vst3Descriptor> = Vec::new();
     for d in found {
         if !out.iter().any(|o| o.id == d.id) {
@@ -138,15 +137,40 @@ fn ensure_scanned(mut r: MutexGuard<'static, Registry>) -> MutexGuard<'static, R
     }
     r.scanning = true;
     let force = std::mem::take(&mut r.force_next);
+    // Clears the scan state and wakes waiters if the scan unwinds, so the next call scans again
+    // instead of waiting for a scan that is gone.
+    let mut owner = ScanOwner { finished: false, forced: force };
     let mut dirs = paths::default_search_paths();
     dirs.extend(r.extra_dirs.iter().cloned());
     drop(r);
-    let list = scan_dirs(&dirs, force);
+    let cache_use = if force { crate::isolated::CacheUse::WriteOnly } else { crate::isolated::CacheUse::ReadWrite };
+    let list = scan_dirs(&dirs, cache_use);
     let mut r = lock();
     r.scanned = Some(list);
     r.scanning = false;
+    owner.finished = true;
     scan_finished().notify_all();
     r
+}
+
+/// Releases a scan's ownership if it unwinds (a panicking logger, say) before it stored its result.
+struct ScanOwner {
+    finished: bool,
+    /// The scan was a forced one, whose retry must stay forced.
+    forced: bool,
+}
+
+impl Drop for ScanOwner {
+    fn drop(&mut self) {
+        if self.finished {
+            return;
+        }
+        let mut r = lock();
+        r.scanning = false;
+        r.background = false;
+        r.force_next |= self.forced;
+        scan_finished().notify_all();
+    }
 }
 
 pub fn scan() -> Vec<Vst3Descriptor> {
@@ -183,8 +207,8 @@ pub fn scan_in_background() -> crate::ScanState {
         r.background = true;
         crate::isolated::start_progress(0);
         let spawned = std::thread::Builder::new().name("vst3-scan".into()).spawn(|| {
-            let mut r = ensure_scanned(lock());
-            r.background = false;
+            let _done = BackgroundDone;
+            drop(ensure_scanned(lock()));
         });
         if spawned.is_err() {
             r.background = false;
@@ -195,8 +219,21 @@ pub fn scan_in_background() -> crate::ScanState {
     crate::ScanState::Scanning { done, total }
 }
 
+/// Clears the background-scan flag when the background scan ends, also if it unwinds.
+struct BackgroundDone;
+
+impl Drop for BackgroundDone {
+    fn drop(&mut self) {
+        lock().background = false;
+    }
+}
+
 pub fn add_search_dir(dir: &Path) -> usize {
     let mut r = lock();
+    // Not while a full scan runs: it would publish its own list afterwards and drop what this added.
+    while r.scanning {
+        r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
+    }
     if !r.extra_dirs.iter().any(|d| d == dir) {
         r.extra_dirs.push(dir.to_path_buf());
     }

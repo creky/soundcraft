@@ -16,8 +16,8 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock, PoisonError, mpsc};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, mpsc};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// The argument that turns the app into a one-file scanner: `<exe> --plugin-scan-worker clap <path>`.
@@ -41,7 +41,7 @@ const MAX_OUTPUT: u64 = 64 * 1024 * 1024;
 /// The longest line of output kept: the answer for a shell plugin with many classes is the largest.
 const MAX_LINE: usize = 16 * 1024 * 1024;
 /// Bumped when the cache's shape or meaning changes; an older file is ignored.
-const CACHE_VERSION: u32 = 1;
+const CACHE_VERSION: u32 = 2;
 
 struct Config {
     exe: PathBuf,
@@ -89,6 +89,10 @@ enum Outcome {
     Crashed(String),
     /// The helper was still running after [`TIMEOUT`] and was killed.
     TimedOut,
+    /// The scanner itself could not start a helper or its reader (a temporary lack of resources).
+    /// Not the plugin's doing, so never kept in the cache: the next scan tries again.
+    #[serde(skip)]
+    NotStarted(String),
 }
 
 /// The size and modification time of a file's binary: a changed plugin is scanned again.
@@ -105,9 +109,60 @@ fn stamp(bundle: &Path) -> Option<Stamp> {
     Some(Stamp { size: m.len(), modified_ns: u64::try_from(modified.as_nanos()).unwrap_or(u64::MAX) })
 }
 
+/// A path as the bytes (Unix) or UTF-16 units (Windows) the system stores it in, so a path that is
+/// not valid Unicode survives the cache file unchanged.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct NativePath(PathBuf);
+
+impl NativePath {
+    #[cfg(unix)]
+    fn units(&self) -> Vec<u32> {
+        use std::os::unix::ffi::OsStrExt;
+        self.0.as_os_str().as_bytes().iter().map(|&b| u32::from(b)).collect()
+    }
+    #[cfg(unix)]
+    fn from_units(units: &[u32]) -> Option<Self> {
+        use std::os::unix::ffi::OsStringExt;
+        let bytes: Option<Vec<u8>> = units.iter().map(|&u| u8::try_from(u).ok()).collect();
+        Some(Self(PathBuf::from(std::ffi::OsString::from_vec(bytes?))))
+    }
+    #[cfg(windows)]
+    fn units(&self) -> Vec<u32> {
+        use std::os::windows::ffi::OsStrExt;
+        self.0.as_os_str().encode_wide().map(u32::from).collect()
+    }
+    #[cfg(windows)]
+    fn from_units(units: &[u32]) -> Option<Self> {
+        use std::os::windows::ffi::OsStringExt;
+        let wide: Option<Vec<u16>> = units.iter().map(|&u| u16::try_from(u).ok()).collect();
+        Some(Self(PathBuf::from(std::ffi::OsString::from_wide(&wide?))))
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn units(&self) -> Vec<u32> {
+        self.0.to_string_lossy().chars().map(u32::from).collect()
+    }
+    #[cfg(not(any(unix, windows)))]
+    fn from_units(units: &[u32]) -> Option<Self> {
+        units.iter().map(|&u| char::from_u32(u)).collect::<Option<String>>().map(|s| Self(PathBuf::from(s)))
+    }
+}
+
+impl Serialize for NativePath {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        self.units().serialize(s)
+    }
+}
+
+impl<'de> Deserialize<'de> for NativePath {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let units = Vec::<u32>::deserialize(d)?;
+        Self::from_units(&units).ok_or_else(|| serde::de::Error::custom("not a path"))
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CacheEntry {
-    path: PathBuf,
+    path: NativePath,
     stamp: Stamp,
     outcome: Outcome,
 }
@@ -121,7 +176,7 @@ struct CacheFile {
 fn read_cache(path: &Path) -> HashMap<PathBuf, CacheEntry> {
     let Ok(text) = std::fs::read_to_string(path) else { return HashMap::new() };
     match serde_json::from_str::<CacheFile>(&text) {
-        Ok(f) if f.version == CACHE_VERSION => f.entries.into_iter().map(|e| (e.path.clone(), e)).collect(),
+        Ok(f) if f.version == CACHE_VERSION => f.entries.into_iter().map(|e| (e.path.0.clone(), e)).collect(),
         Ok(_) => HashMap::new(),
         Err(e) => {
             log::warn!("ignoring the CLAP scan cache {}: {e}", path.display());
@@ -137,9 +192,17 @@ fn write_cache(path: &Path, entries: Vec<CacheEntry>) {
         Ok(t) => t,
         Err(e) => return log::warn!("cannot save the CLAP scan cache: {e}"),
     };
-    let tmp = path.with_extension("json.tmp");
+    // A temporary file of this write's own: two app processes writing the cache at once must not
+    // share one, or one could rename the other's half-written file into place.
+    static WRITES: AtomicUsize = AtomicUsize::new(0);
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(format!(".{}.{}.tmp", std::process::id(), WRITES.fetch_add(1, Ordering::Relaxed)));
+    let tmp = PathBuf::from(tmp);
     let written =
         path.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|()| std::fs::write(&tmp, text)).and_then(|()| std::fs::rename(&tmp, path));
+    if written.is_err() {
+        let _ = std::fs::remove_file(&tmp);
+    }
     if let Err(e) = written {
         log::warn!("cannot save the CLAP scan cache {}: {e}", path.display());
     }
@@ -154,12 +217,20 @@ pub fn worker_main(args: &[std::ffi::OsString]) -> Option<i32> {
         return None;
     }
     let outcome = match crate::registry::load_bundle(Path::new(path)) {
-        Ok(found) => Outcome::Found(found),
+        // The path is left out: the parent knows which file it asked about, and a path that is not
+        // valid Unicode could not be written as JSON.
+        Ok(mut found) => {
+            for d in &mut found {
+                d.path = PathBuf::new();
+            }
+            Outcome::Found(found)
+        }
         Err(e) => Outcome::Failed(e.to_string()),
     };
     let line = serde_json::to_string(&outcome).unwrap_or_else(|e| format!("{{\"failed\":\"cannot encode the result: {e}\"}}"));
     let mut out = std::io::stdout().lock();
-    let _ = writeln!(out, "{RESULT_PREFIX}{line}");
+    // Starts on a line of its own, even if the plugin left output without a newline.
+    let _ = writeln!(out, "\n{RESULT_PREFIX}{line}");
     let _ = out.flush();
     drop(out);
     Some(0)
@@ -190,54 +261,140 @@ fn describe(status: ExitStatus) -> String {
     }
 }
 
+/// A helper's output pipe, which can be waited on without blocking.
+#[cfg(unix)]
+trait Waitable: std::os::fd::AsFd {}
+#[cfg(unix)]
+impl<T: std::os::fd::AsFd> Waitable for T {}
+#[cfg(windows)]
+trait Waitable: std::os::windows::io::AsRawHandle {}
+#[cfg(windows)]
+impl<T: std::os::windows::io::AsRawHandle> Waitable for T {}
+#[cfg(not(any(unix, windows)))]
+trait Waitable {}
+#[cfg(not(any(unix, windows)))]
+impl<T> Waitable for T {}
+
 /// Reads a helper's output and sends its marked result line as soon as that line is complete: not
 /// at end of file, because a process the plugin started (a licence agent) can inherit the pipe and
 /// keep it open after the helper has answered and gone. Other lines are dropped as they are read
 /// and a line is never kept longer than [`MAX_LINE`], so a plugin printing without end can't fill
 /// memory; reading stops for good after [`MAX_OUTPUT`] bytes.
-fn read_result(mut out: impl Read, tx: &mpsc::Sender<String>) {
+fn read_result(mut out: impl Read + Waitable, tx: &mpsc::Sender<String>, cancel: &AtomicBool) {
     let mut line: Vec<u8> = Vec::new();
-    // The line being read is not a result line (it started with something else, or is too long).
-    let mut ignore = false;
+    // The line being read ran past [`MAX_LINE`] before its end; the rest of it is dropped.
+    let mut too_long = false;
     let mut total: u64 = 0;
     let mut chunk = [0u8; 8192];
     let prefix = RESULT_PREFIX.as_bytes();
-    let send = |line: &[u8]| -> bool {
-        match line.strip_prefix(prefix) {
-            Some(rest) => {
-                // A closed channel means the scan no longer wants the answer; stop reading either way.
-                let _ = tx.send(String::from_utf8_lossy(rest).trim_end().to_string());
-                true
-            }
-            None => false,
-        }
+    let answer = |line: &[u8]| -> Option<String> {
+        // Found anywhere in the line: a plugin may have printed something before it without a newline.
+        let at = line.windows(prefix.len()).position(|w| w == prefix)?;
+        let rest = line.get(at.saturating_add(prefix.len())..).unwrap_or_default();
+        Some(String::from_utf8_lossy(rest).trim_end().to_string())
     };
     while total < MAX_OUTPUT {
-        let n = match out.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
+        let n = match read_ready(&mut out, &mut chunk, cancel) {
+            Ok(0) => break,
             Ok(n) => n,
+            Err(_) => return,
         };
         total = total.saturating_add(n as u64);
         for &b in chunk.get(..n).unwrap_or_default() {
             if b == b'\n' {
-                if !ignore && send(&line) {
+                if !too_long && let Some(a) = answer(&line) {
+                    let _ = tx.send(a);
                     return;
                 }
                 line.clear();
-                ignore = false;
-            } else if !ignore {
+                too_long = false;
+            } else if !too_long {
                 line.push(b);
-                let started_wrong = line.len() <= prefix.len() && !prefix.starts_with(&line);
-                if started_wrong || line.len() > MAX_LINE {
-                    ignore = true;
+                if line.len() > MAX_LINE {
+                    too_long = true;
                     line.clear();
                 }
             }
         }
     }
     // A last line without its newline.
-    if !ignore {
-        send(&line);
+    if !too_long && let Some(a) = answer(&line) {
+        let _ = tx.send(a);
+    }
+}
+
+/// Reads what is there, waiting at most a moment for it, so a cancelled reader stops even while a
+/// process that inherited the pipe keeps it open. `Ok(0)` is end of file, an error is cancelled or
+/// failed.
+fn read_ready(out: &mut (impl Read + Waitable), buf: &mut [u8], cancel: &AtomicBool) -> std::io::Result<usize> {
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return Err(std::io::ErrorKind::Interrupted.into());
+        }
+        if wait_readable(out, Duration::from_millis(100))? {
+            return out.read(buf);
+        }
+    }
+}
+
+/// Whether `out` has bytes (or end of file) to read within `timeout`.
+#[cfg(unix)]
+fn wait_readable(out: &impl std::os::fd::AsFd, timeout: Duration) -> std::io::Result<bool> {
+    use std::os::fd::AsRawFd;
+    let mut p = libc::pollfd { fd: out.as_fd().as_raw_fd(), events: libc::POLLIN, revents: 0 };
+    let ms = i32::try_from(timeout.as_millis()).unwrap_or(i32::MAX);
+    // SAFETY: `p` is one valid pollfd that lives for the call, and `out` keeps its descriptor open.
+    #[allow(unsafe_code)]
+    // SAFETY: p is one valid pollfd that lives for the call, and out keeps its descriptor open.
+    let n = unsafe { libc::poll(&mut p, 1, ms) };
+    if n < 0 {
+        let e = std::io::Error::last_os_error();
+        return if e.kind() == std::io::ErrorKind::Interrupted { Ok(false) } else { Err(e) };
+    }
+    Ok(n > 0)
+}
+
+/// Whether `out` has bytes (or end of file) to read within `timeout`.
+#[cfg(windows)]
+fn wait_readable(out: &impl std::os::windows::io::AsRawHandle, timeout: Duration) -> std::io::Result<bool> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let mut avail: u32 = 0;
+        // SAFETY: the handle is `out`'s open pipe; only `avail` is written, the optional buffers are null.
+        #[allow(unsafe_code)]
+        // SAFETY: the handle is out's open pipe; only avail is written, the optional buffers are null.
+        let ok = unsafe {
+            windows_sys::Win32::System::Pipes::PeekNamedPipe(
+                out.as_raw_handle(),
+                std::ptr::null_mut(),
+                0,
+                std::ptr::null_mut(),
+                &mut avail,
+                std::ptr::null_mut(),
+            )
+        };
+        // A broken pipe (the writers are gone) is reported to the read as end of file.
+        if ok == 0 || avail > 0 {
+            return Ok(true);
+        }
+        if Instant::now() >= deadline {
+            return Ok(false);
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[cfg(not(any(unix, windows)))]
+fn wait_readable(_out: &impl Read, _timeout: Duration) -> std::io::Result<bool> {
+    Ok(true)
+}
+
+/// Tells the reader thread to stop when the scan of one helper is over.
+struct CancelOnDrop(Arc<AtomicBool>);
+
+impl Drop for CancelOnDrop {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
     }
 }
 
@@ -255,8 +412,15 @@ fn stop(child: &mut Child) {
 }
 
 /// What the helper's marked line says.
-fn decode(answer: &str, status: Option<ExitStatus>) -> Outcome {
+fn decode(answer: &str, status: Option<ExitStatus>, bundle: &Path) -> Outcome {
     match serde_json::from_str::<Outcome>(answer) {
+        Ok(Outcome::Found(mut found)) => {
+            for d in &mut found {
+                d.path = bundle.to_path_buf();
+            }
+            Outcome::Found(found)
+        }
+        Ok(Outcome::NotStarted(_)) => Outcome::Crashed("unreadable answer".to_string()),
         Ok(o) => o,
         Err(e) => Outcome::Crashed(format!("unreadable answer ({e}){}", status.map_or(String::new(), |s| format!(", {}", describe(s))))),
     }
@@ -283,16 +447,24 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     }
     let mut child = match cmd.spawn() {
         Ok(c) => c,
-        Err(e) => return Outcome::Failed(format!("cannot start the plugin scanner: {e}")),
+        Err(e) => return Outcome::NotStarted(format!("cannot start the plugin scanner: {e}")),
     };
     // Read on another thread, so a large shell plugin's answer can't fill the pipe and block the
     // helper. Never joined: it ends at end of file, at the answer or at the output limit.
     let (tx, rx) = mpsc::channel::<String>();
-    let reader = child.stdout.take().map(|out| std::thread::Builder::new().name("plugin-scan-read".into()).spawn(move || read_result(out, &tx)));
+    let cancel = Arc::new(AtomicBool::new(false));
+    let reader_cancel = Arc::clone(&cancel);
+    let reader = child
+        .stdout
+        .take()
+        .map(|out| std::thread::Builder::new().name("plugin-scan-read".into()).spawn(move || read_result(out, &tx, &reader_cancel)));
     if !matches!(reader, Some(Ok(_))) {
         stop(&mut child);
-        return Outcome::Failed("cannot start the plugin scanner: no output reader".to_string());
+        return Outcome::NotStarted("cannot start the plugin scanner: no output reader".to_string());
     }
+    // Whatever happens, the reader stops soon after this returns, even if a process the plugin
+    // started keeps the pipe open.
+    let _cancel_on_return = CancelOnDrop(cancel);
     let started = Instant::now();
     let mut answer: Option<(String, Instant)> = None;
     let mut exited: Option<ExitStatus> = None;
@@ -320,7 +492,7 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
                         describe(status)
                     );
                 }
-                return decode(a, Some(status));
+                return decode(a, Some(status), bundle);
             }
             (Some((a, at)), None) if at.elapsed() >= EXIT_GRACE => {
                 log::warn!(
@@ -329,12 +501,12 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
                     EXIT_GRACE.as_secs()
                 );
                 stop(&mut child);
-                return decode(a, None);
+                return decode(a, None, bundle);
             }
             (None, Some(status)) => {
                 // The helper is gone; its answer may still be on its way through the reader.
                 return match rx.recv_timeout(READ_GRACE) {
-                    Ok(a) => decode(&a, Some(status)),
+                    Ok(a) => decode(&a, Some(status), bundle),
                     Err(_) => Outcome::Crashed(describe(status)),
                 };
             }
@@ -347,14 +519,25 @@ fn run_helper(mut cmd: Command, bundle: &Path) -> Outcome {
     }
 }
 
+/// How a scan uses the cache on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CacheUse {
+    /// Use what is cached for unchanged files, and save the results.
+    ReadWrite,
+    /// Ignore what is cached, and save the fresh results (a rescan).
+    WriteOnly,
+    /// Neither read nor write the cache (a scan of given folders, which leaves the cache alone).
+    None,
+}
+
 /// Scans `bundles` in helpers (or from the cache) and returns every descriptor found, in file
-/// order. `force` ignores the cache (a rescan). Needs [`enable`].
-pub(crate) fn scan(bundles: &[PathBuf], force: bool) -> Vec<ClapDescriptor> {
+/// order. Needs [`enable`].
+pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<ClapDescriptor> {
     let Some(config) = CONFIG.get() else { return Vec::new() };
     let started = Instant::now();
     start_progress(bundles.len());
-    let cache = match (&config.cache, force) {
-        (Some(p), false) => read_cache(p),
+    let cache = match (&config.cache, cache_use) {
+        (Some(p), CacheUse::ReadWrite) => read_cache(p),
         _ => HashMap::new(),
     };
     let stamps: Vec<Option<Stamp>> = bundles.iter().map(|b| stamp(b)).collect();
@@ -416,6 +599,11 @@ pub(crate) fn scan(bundles: &[PathBuf], force: bool) -> Vec<ClapDescriptor> {
                 crashed = crashed.saturating_add(1);
                 log::warn!("CLAP plugin {} crashed the plugin scanner ({how}); skipped until it changes or plugins are rescanned", bundle.display());
             }
+            Outcome::NotStarted(e) => {
+                failed = failed.saturating_add(1);
+                log::warn!("CLAP plugin {} was not scanned: {e}", bundle.display());
+                continue;
+            }
             Outcome::TimedOut => {
                 crashed = crashed.saturating_add(1);
                 log::warn!(
@@ -426,10 +614,12 @@ pub(crate) fn scan(bundles: &[PathBuf], force: bool) -> Vec<ClapDescriptor> {
             }
         }
         if let Some(stamp) = stamp {
-            entries.push(CacheEntry { path: bundle.clone(), stamp, outcome });
+            entries.push(CacheEntry { path: NativePath(bundle.clone()), stamp, outcome });
         }
     }
-    if let Some(p) = &config.cache {
+    if let Some(p) = &config.cache
+        && cache_use != CacheUse::None
+    {
         write_cache(p, entries);
     }
     log::info!(
@@ -457,9 +647,13 @@ mod tests {
     #[test]
     fn outcomes_round_trip_through_the_cache_format() {
         let entries = vec![
-            CacheEntry { path: "a.clap".into(), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Crashed("exit code 0xC0000005".into()) },
-            CacheEntry { path: "b.clap".into(), stamp: Stamp { size: 3, modified_ns: 4 }, outcome: Outcome::TimedOut },
-            CacheEntry { path: "c.clap".into(), stamp: Stamp { size: 5, modified_ns: 6 }, outcome: Outcome::Found(Vec::new()) },
+            CacheEntry {
+                path: NativePath("a.clap".into()),
+                stamp: Stamp { size: 1, modified_ns: 2 },
+                outcome: Outcome::Crashed("exit code 0xC0000005".into()),
+            },
+            CacheEntry { path: NativePath("b.clap".into()), stamp: Stamp { size: 3, modified_ns: 4 }, outcome: Outcome::TimedOut },
+            CacheEntry { path: NativePath("c.clap".into()), stamp: Stamp { size: 5, modified_ns: 6 }, outcome: Outcome::Found(Vec::new()) },
         ];
         let d = std::env::temp_dir().join(format!("soundcraft-clap-cache-{}", std::process::id()));
         let file = d.join("clap-scan.json");
@@ -530,5 +724,78 @@ mod tests {
     fn an_answer_counts_even_when_the_helper_then_fails() {
         let outcome = sh(r#"echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'; exit 3"#);
         assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_answer_glued_to_unterminated_plugin_output_is_found() {
+        let outcome = sh(r#"printf 'noise'; echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'"#);
+        assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_reader_whose_helper_gave_no_answer_stops_even_if_the_pipe_stays_open() {
+        let before = reader_threads();
+        // The helper exits without answering; a process it started keeps its output open for a while.
+        let outcome = sh("sleep 6 & exit 0");
+        assert!(matches!(outcome, Outcome::Crashed(_)), "{outcome:?}");
+        let until = Instant::now() + Duration::from_secs(3);
+        while reader_threads() > before && Instant::now() < until {
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        assert!(reader_threads() <= before, "the reader thread is still waiting on the pipe");
+        // And the answer case still returns promptly while the pipe is held.
+        let t = Instant::now();
+        let outcome = sh(r#"sleep 6 & echo 'SOUNDCRAFT-PLUGIN-SCAN {"found":[]}'"#);
+        assert!(matches!(outcome, Outcome::Found(_)), "{outcome:?}");
+        assert!(t.elapsed() < Duration::from_secs(4));
+    }
+
+    #[cfg(target_os = "linux")]
+    fn reader_threads() -> usize {
+        std::fs::read_dir("/proc/self/task")
+            .map(|tasks| {
+                tasks.flatten().filter(|t| std::fs::read_to_string(t.path().join("comm")).is_ok_and(|n| n.trim() == "plugin-scan-rea")).count()
+            })
+            .unwrap_or(0)
+    }
+
+    #[cfg(all(unix, not(target_os = "linux")))]
+    fn reader_threads() -> usize {
+        0
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_that_is_not_unicode_survives_the_cache() {
+        use std::os::unix::ffi::OsStringExt;
+        let odd = PathBuf::from(std::ffi::OsString::from_vec(b"/plugins/\xff\xfe/Odd.clap".to_vec()));
+        let d = std::env::temp_dir().join(format!("soundcraft-clap-oddpath-{}", std::process::id()));
+        let file = d.join("scan.json");
+        write_cache(
+            &file,
+            vec![CacheEntry { path: NativePath(odd.clone()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::Found(Vec::new()) }],
+        );
+        let back = read_cache(&file);
+        assert!(back.contains_key(&odd), "cached paths: {:?}", back.keys().collect::<Vec<_>>());
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn cache_writes_use_a_temporary_file_of_their_own_and_leave_none_behind() {
+        let d = std::env::temp_dir().join(format!("soundcraft-clap-tmpname-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let file = d.join("scan.json");
+        std::fs::write(d.join("scan.json.tmp"), "someone else's half-written file").ok();
+        write_cache(
+            &file,
+            vec![CacheEntry { path: NativePath("a.clap".into()), stamp: Stamp { size: 1, modified_ns: 2 }, outcome: Outcome::TimedOut }],
+        );
+        assert_eq!(read_cache(&file).len(), 1);
+        let left: Vec<_> = std::fs::read_dir(&d).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+        assert!(left.iter().all(|n| n == "scan.json" || n == "scan.json.tmp"), "{left:?}");
+        assert_eq!(std::fs::read_to_string(d.join("scan.json.tmp")).unwrap(), "someone else's half-written file");
+        let _ = std::fs::remove_dir_all(&d);
     }
 }
