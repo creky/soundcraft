@@ -421,6 +421,48 @@ fn stop(child: &mut Child) {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+    reap_later(child.id());
+}
+
+/// Hands a helper that was killed but has not exited yet (stuck in the system's loader, say) to the
+/// reaper thread, which collects it once it does exit, so it does not stay a zombie process.
+fn reap_later(pid: u32) {
+    static REAPER: OnceLock<Option<mpsc::Sender<u32>>> = OnceLock::new();
+    let tx = REAPER.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<u32>();
+        let spawned = std::thread::Builder::new().name("plugin-scan-reap".into()).spawn(move || {
+            let mut pids: Vec<u32> = Vec::new();
+            loop {
+                match rx.recv_timeout(Duration::from_millis(500)) {
+                    Ok(pid) => pids.push(pid),
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => return,
+                }
+                pids.retain(|&pid| !reaped(pid));
+            }
+        });
+        spawned.ok().map(|_| tx)
+    });
+    if let Some(tx) = tx {
+        let _ = tx.send(pid);
+    }
+}
+
+/// Whether the killed helper `pid` has exited and been collected. Only a child of this process
+/// can be collected this way.
+#[cfg(unix)]
+fn reaped(pid: u32) -> bool {
+    let Ok(pid) = libc::pid_t::try_from(pid) else { return true };
+    #[allow(unsafe_code)]
+    // SAFETY: waitpid takes a pid and an optional status pointer, null here; WNOHANG never blocks.
+    let r = unsafe { libc::waitpid(pid, std::ptr::null_mut(), libc::WNOHANG) };
+    // Collected now, or not our child any more.
+    r == pid || (r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::ECHILD))
+}
+
+#[cfg(not(unix))]
+fn reaped(_pid: u32) -> bool {
+    true
 }
 
 /// What the helper's marked line says.
@@ -607,6 +649,7 @@ pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Vst3Descript
                 failed = failed.saturating_add(1);
                 log::warn!("{e}");
             }
+
             Outcome::Crashed(how) => {
                 crashed = crashed.saturating_add(1);
                 log::warn!("VST3 plugin {} crashed the plugin scanner ({how}); skipped until it changes or plugins are rescanned", bundle.display());
@@ -624,6 +667,11 @@ pub(crate) fn scan(bundles: &[PathBuf], cache_use: CacheUse) -> Vec<Vst3Descript
                     TIMEOUT.as_secs()
                 );
             }
+        }
+        // A clean refusal is not kept: it can come from a missing dependency, which the user may
+        // install later without changing the plugin file, so the next launch tries it again.
+        if matches!(outcome, Outcome::Failed(_)) {
+            continue;
         }
         if let Some(stamp) = stamp {
             entries.push(CacheEntry { path: NativePath(bundle.clone()), stamp, outcome });
@@ -750,7 +798,7 @@ mod tests {
     fn a_reader_whose_helper_gave_no_answer_stops_even_if_the_pipe_stays_open() {
         let before = reader_threads();
         // The helper exits without answering; a process it started keeps its output open for a while.
-        let outcome = sh("sleep 6 & exit 0");
+        let outcome = sh("sleep 30 & exit 0");
         assert!(matches!(outcome, Outcome::Crashed(_)), "{outcome:?}");
         let until = Instant::now() + Duration::from_secs(3);
         while reader_threads() > before && Instant::now() < until {

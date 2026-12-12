@@ -231,7 +231,9 @@ impl Drop for BackgroundDone {
 pub fn add_search_dir(dir: &Path) -> usize {
     let mut r = lock();
     // Not while a full scan runs: it would publish its own list afterwards and drop what this added.
-    while r.scanning {
+    // Also while a background scan is queued but has not started: publishing this directory's
+    // plugins as the scanned list would make that scan skip the default folders.
+    while r.scanning || (r.background && r.scanned.is_none()) {
         r = scan_finished().wait(r).unwrap_or_else(PoisonError::into_inner);
     }
     if !r.extra_dirs.iter().any(|d| d == dir) {
