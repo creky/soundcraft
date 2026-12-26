@@ -19,6 +19,10 @@ impl SoundApp {
         self.pending_open = None;
         self.dialogs.session_replaced();
         self.ops.clear_beat_analysis_range();
+        // A Change Meter draft holds the old session's meter: Apply must not write it into the new one.
+        if self.ops.discard_meter_draft() {
+            self.ui.show_time_ops = false;
+        }
         #[cfg(any(unix, windows))]
         {
             self.media.search_after_load();

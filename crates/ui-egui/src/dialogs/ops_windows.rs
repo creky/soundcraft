@@ -113,6 +113,19 @@ pub fn show(app: &mut SoundApp, ctx: &egui::Context) {
 }
 
 impl OpsState {
+    /// Forget a Change Meter draft read from the session that was just replaced. Returns whether
+    /// the Time Operations window was showing it, so the caller can close that window.
+    pub(crate) fn discard_meter_draft(&mut self) -> bool {
+        let defaults = OpsState::default();
+        self.meter_num = defaults.meter_num;
+        self.meter_den = defaults.meter_den;
+        let showing = self.time_op == "change meter";
+        if showing {
+            self.time_op = defaults.time_op;
+        }
+        showing
+    }
+
     pub(crate) fn clear_beat_analysis_range(&mut self) {
         self.beat_start.clear();
         self.beat_end.clear();
