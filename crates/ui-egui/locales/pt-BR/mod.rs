@@ -290,8 +290,8 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "Text for naming the clips that editing makes from the selected clips:" => {
             "Texto para nomear os clipes criados ao editar os clipes selecionados:"
         }
-        "The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks." => {
-            "A mixagem é processada em blocos do tamanho do buffer, de até 512 amostras; um buffer maior é processado em vários blocos de 512 amostras."
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => {
+            "Os blocos de mixagem seguem o callback do dispositivo na taxa de amostragem da sessão, até 512 amostras. Callbacks maiores são processados em vários blocos."
         }
         "Theme" => "Tema",
         "Thin All" => "Simplificar tudo",

@@ -746,7 +746,7 @@ pub fn playback_engine(app: &mut SoundApp, ctx: &egui::Context) {
         });
         ui.label(
             egui::RichText::new(crate::localization::text(
-                "The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks.",
+                "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks.",
             ))
             .small()
             .color(t.text_dim),

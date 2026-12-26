@@ -1124,7 +1124,7 @@ pub(super) fn translate(source: &str) -> Option<&'static str> {
         "The end is not a position." => "终点不是有效位置。",
         "The file stays on disk." => "文件仍保留在磁盘上。",
         "The files stay on disk." => "文件仍保留在磁盘上。",
-        "The mix is rendered in blocks as long as the buffer, up to 512 samples; a larger buffer is rendered as several 512-sample blocks." => "混音按与缓冲区等长的块渲染，每块最多 512 个采样；更大的缓冲区分成多个 512 个采样的块渲染。",
+        "Mix blocks follow the device callback at the session sample rate, up to 512 samples. Larger callbacks are handled in multiple blocks." => "混音块按会话采样率跟随设备回调，每块最多 512 个采样。更大的回调会分成多个块处理。",
         "The start is not a position." => "起点不是有效位置。",
         "Theme" => "主题",
         "These settings are saved as you change them; Cancel doesn't undo them." => "这些设置在更改时即被保存；“取消”不会撤销它们。",
