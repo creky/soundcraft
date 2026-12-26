@@ -2887,6 +2887,23 @@ mod tests {
     }
 
     #[test]
+    fn replacing_the_session_discards_a_change_meter_draft() {
+        let mut app = SoundApp::new(soundcraft_engine::demo::demo_engine(), None, crate::Services::default());
+        app.ops.time_op = "change meter".into();
+        app.ops.meter_num = 7;
+        app.ops.meter_den = 8;
+        app.ui.show_time_ops = true;
+        app.document_replaced();
+        assert!(!app.ui.show_time_ops, "Apply must not write the old session's meter into the new one");
+        assert_eq!((app.ops.time_op.as_str(), app.ops.meter_num, app.ops.meter_den), ("insert", 4, 4));
+        app.ops.time_op = "cut".into();
+        app.ui.show_time_ops = true;
+        app.document_replaced();
+        assert!(app.ui.show_time_ops, "another Time Operations mode stays open");
+        assert_eq!(app.ops.time_op, "cut");
+    }
+
+    #[test]
     fn clip_rename_opens_the_rename_dialog_for_the_selected_clip() {
         let mut e = soundcraft_engine::demo::demo_engine();
         let mut d = Dialogs::default();
